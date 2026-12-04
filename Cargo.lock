@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "datasus-arrow"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "datasus-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-csv",
@@ -417,11 +417,11 @@ dependencies = [
 
 [[package]]
 name = "datasus-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "datasus-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "datasus-arrow",

@@ -88,5 +88,5 @@ pub fn open(path: impl AsRef<Path>, opts: &ReadOptions) -> Result<Table, Error> 
 
 /// Same as [`open`], for a file already in memory.
 pub fn from_bytes(bytes: Vec<u8>, opts: &ReadOptions) -> Result<Table, Error> {
-    Table::new(decode(bytes)?, opts)
+    Table::from_source(container::classify(bytes, DEFAULT_MAX_DECOMPRESSED)?, opts)
 }

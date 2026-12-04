@@ -177,6 +177,142 @@ impl State<'_> {
     }
 }
 
+/// Largest distance a match can reach back: 64 distance codes with up to 6
+/// extra bits.  A [`Stream`] caller must keep at least this many bytes of
+/// already produced output in the buffer.
+pub const WINDOW: usize = 4096;
+
+/// A PKWare DCL stream decompressed in pieces.
+///
+/// [`blast`] produces the whole output at once; a `Stream` produces it on
+/// demand, so a caller that consumes the output as it comes never holds
+/// more than a window of it in memory.
+pub struct Stream {
+    pos: usize,
+    bitbuf: u32,
+    bitcnt: u32,
+    lit: u32,
+    dict: u32,
+    started: bool,
+    finished: bool,
+    produced: usize,
+    max_out: usize,
+    litcode: Huffman,
+    lencode: Huffman,
+    distcode: Huffman,
+}
+
+impl Stream {
+    /// A stream that produces at most `max_out` bytes; see [`blast`].
+    pub fn new(max_out: usize) -> Stream {
+        Stream {
+            pos: 0,
+            bitbuf: 0,
+            bitcnt: 0,
+            lit: 0,
+            dict: 0,
+            started: false,
+            finished: false,
+            produced: 0,
+            max_out,
+            litcode: construct(&LITLEN),
+            lencode: construct(&LENLEN),
+            distcode: construct(&DISTLEN),
+        }
+    }
+
+    /// Bytes produced so far.
+    pub fn produced(&self) -> usize {
+        self.produced
+    }
+
+    /// Whether the end code was reached.
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Decompress from `input`, appending to `out`, until at least `want`
+    /// bytes were appended by this call or the stream ended.
+    ///
+    /// Every call must receive the same `input`.  Between calls the caller
+    /// may drop bytes from the front of `out`, as long as the last
+    /// [`WINDOW`] bytes this stream produced stay at its end.
+    pub fn fill(&mut self, input: &[u8], out: &mut Vec<u8>, want: usize) -> Result<(), BlastError> {
+        if self.finished {
+            return Ok(());
+        }
+        let mut s = State { input, pos: self.pos, bitbuf: self.bitbuf, bitcnt: self.bitcnt };
+        let result = self.run(&mut s, out, want);
+        self.pos = s.pos;
+        self.bitbuf = s.bitbuf;
+        self.bitcnt = s.bitcnt;
+        result
+    }
+
+    fn run(&mut self, s: &mut State, out: &mut Vec<u8>, want: usize) -> Result<(), BlastError> {
+        if !self.started {
+            self.lit = s.bits(8)?;
+            if self.lit > 1 {
+                return Err(BlastError::BadLiteralFlag);
+            }
+            self.dict = s.bits(8)?;
+            if !(4..=6).contains(&self.dict) {
+                return Err(BlastError::BadDictSize);
+            }
+            self.started = true;
+        }
+        let (lit, dict) = (self.lit, self.dict);
+        let target = out.len().saturating_add(want);
+
+        while out.len() < target {
+            if s.bits(1)? != 0 {
+                let symbol = s.decode(&self.lencode)?;
+                let len = (BASE[symbol] + s.bits(EXTRA[symbol])?) as usize;
+                if len == 519 {
+                    self.finished = true; // end code
+                    break;
+                }
+
+                let shift = if len == 2 { 2 } else { dict };
+                let mut dist = s.decode(&self.distcode)? << shift;
+                dist += s.bits(shift)? as usize;
+                dist += 1;
+
+                if dist > self.produced || dist > out.len() {
+                    return Err(BlastError::DistanceTooFar);
+                }
+
+                let room = self.max_out - self.produced;
+                let over = len > room;
+                let len = len.min(room);
+                let from = out.len() - dist;
+                if dist >= len {
+                    out.extend_from_within(from..from + len);
+                } else {
+                    // Overlapped copy: repeats the last `dist` bytes.
+                    out.reserve(len);
+                    for i in 0..len {
+                        let b = out[from + i];
+                        out.push(b);
+                    }
+                }
+                self.produced += len;
+                if over {
+                    return Err(BlastError::OutputLimit);
+                }
+            } else {
+                let symbol = if lit != 0 { s.decode(&self.litcode)? as u32 } else { s.bits(8)? };
+                if self.produced >= self.max_out {
+                    return Err(BlastError::OutputLimit);
+                }
+                out.push(symbol as u8);
+                self.produced += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Decompress a PKWare DCL stream from `input`, appending at most `max_out`
 /// bytes to `out`.
 ///
@@ -187,66 +323,14 @@ impl State<'_> {
 /// Input after the end code is ignored.  On error, `out` holds whatever was
 /// decompressed so far.
 pub fn blast(input: &[u8], out: &mut Vec<u8>, max_out: usize) -> Result<(), BlastError> {
-    let litcode = construct(&LITLEN);
-    let lencode = construct(&LENLEN);
-    let distcode = construct(&DISTLEN);
-
-    let start = out.len();
-    let mut s = State { input, pos: 0, bitbuf: 0, bitcnt: 0 };
-
-    let lit = s.bits(8)?;
-    if lit > 1 {
-        return Err(BlastError::BadLiteralFlag);
+    if out.is_empty() {
+        return Stream::new(max_out).fill(input, out, usize::MAX);
     }
-    let dict = s.bits(8)?;
-    if !(4..=6).contains(&dict) {
-        return Err(BlastError::BadDictSize);
-    }
-
-    loop {
-        if s.bits(1)? != 0 {
-            let symbol = s.decode(&lencode)?;
-            let len = (BASE[symbol] + s.bits(EXTRA[symbol])?) as usize;
-            if len == 519 {
-                break; // end code
-            }
-
-            let shift = if len == 2 { 2 } else { dict };
-            let mut dist = s.decode(&distcode)? << shift;
-            dist += s.bits(shift)? as usize;
-            dist += 1;
-
-            let produced = out.len() - start;
-            if dist > produced {
-                return Err(BlastError::DistanceTooFar);
-            }
-
-            let room = max_out - produced;
-            let over = len > room;
-            let len = len.min(room);
-            let from = out.len() - dist;
-            if dist >= len {
-                out.extend_from_within(from..from + len);
-            } else {
-                // Overlapped copy: repeats the last `dist` bytes.
-                out.reserve(len);
-                for i in 0..len {
-                    let b = out[from + i];
-                    out.push(b);
-                }
-            }
-            if over {
-                return Err(BlastError::OutputLimit);
-            }
-        } else {
-            let symbol = if lit != 0 { s.decode(&litcode)? as u32 } else { s.bits(8)? };
-            if out.len() - start >= max_out {
-                return Err(BlastError::OutputLimit);
-            }
-            out.push(symbol as u8);
-        }
-    }
-    Ok(())
+    // A match may only reach back into what this call produced.
+    let mut tail = Vec::new();
+    let result = Stream::new(max_out).fill(input, &mut tail, usize::MAX);
+    out.append(&mut tail);
+    result
 }
 
 #[cfg(test)]

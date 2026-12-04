@@ -5,8 +5,9 @@
 //! in which the three layouts are tried.
 
 use std::ops::Range;
+use std::sync::Arc;
 
-use crate::blast::{blast, BlastError};
+use crate::blast::{blast, BlastError, Stream, WINDOW};
 use crate::Error;
 
 /// Bytes between the DBF header and the compressed payload in a DBC file.
@@ -219,4 +220,145 @@ pub fn decode_with_limit(buf: Vec<u8>, max_bytes: u64) -> Result<DbfData, Error>
     let header_len = le_u16(&out[8..]) as usize;
     let records = Records::InBuf(header_len..out.len());
     Ok(DbfData { buf: out, header_len, records, container: Container::WholeFileDbc })
+}
+
+/// A DBC file whose record area is decompressed on demand instead of being
+/// held in memory.
+pub(crate) struct Packed {
+    pub(crate) buf: Arc<Vec<u8>>,
+    /// Offset of the compressed payload in `buf`.
+    pub(crate) payload: usize,
+    /// Most bytes the record area may decompress to.
+    pub(crate) limit: usize,
+    /// Whether reaching `limit` means the declared record area is complete
+    /// (as opposed to the file being larger than allowed).
+    pub(crate) limit_is_end: bool,
+}
+
+impl Packed {
+    pub(crate) fn records(&self) -> RecordStream {
+        RecordStream {
+            buf: Arc::clone(&self.buf),
+            payload: self.payload,
+            limit_is_end: self.limit_is_end,
+            stream: Stream::new(self.limit),
+            out: Vec::new(),
+            read: 0,
+            done: false,
+        }
+    }
+}
+
+/// What [`classify`] found in a file.
+pub(crate) enum Source {
+    /// Records already uncompressed in memory.
+    Memory(DbfData),
+    /// A DBF header followed by something that is not plain records: a DBC
+    /// record area or a truncated plain DBF.  `offsets` are the places
+    /// where the compressed payload may start, in the order to try them.
+    Packed { buf: Vec<u8>, header_len: usize, offsets: Vec<usize>, max_bytes: u64 },
+}
+
+/// Recognise the layout of `buf` without decompressing a DBC record area.
+pub(crate) fn classify(buf: Vec<u8>, max_bytes: u64) -> Result<Source, Error> {
+    if looks_like_complete_dbf(&buf) {
+        let header_len = le_u16(&buf[8..]) as usize;
+        let record_len = le_u16(&buf[10..]) as usize;
+        if looks_like_plain_dbf_records(&buf, header_len, record_len) {
+            let records = Records::InBuf(header_len..buf.len());
+            return Ok(Source::Memory(DbfData {
+                buf,
+                header_len,
+                records,
+                container: Container::PlainDbf,
+            }));
+        }
+    }
+
+    if looks_like_dbf_header(&buf) {
+        let header_len = le_u16(&buf[8..]) as usize;
+        let mut offsets = Vec::with_capacity(2);
+        if header_len + CRC_OFFSET < buf.len() {
+            offsets.push(header_len + CRC_OFFSET);
+        }
+        // Some DBC files have no CRC bytes between header and payload.
+        offsets.push(header_len);
+        return Ok(Source::Packed { buf, header_len, offsets, max_bytes });
+    }
+
+    decode_with_limit(buf, max_bytes).map(Source::Memory)
+}
+
+/// The view of a [`Source::Packed`] file as a truncated plain DBF, if its
+/// bytes allow that reading.
+pub(crate) fn truncated_dbf(buf: Vec<u8>, header_len: usize) -> Result<DbfData, Vec<u8>> {
+    let record_len = le_u16(&buf[10..]) as usize;
+    if looks_like_plain_dbf_records(&buf, header_len, record_len) {
+        let records = Records::InBuf(header_len..buf.len());
+        Ok(DbfData { buf, header_len, records, container: Container::TruncatedDbf })
+    } else {
+        Err(buf)
+    }
+}
+
+/// Limits for decompressing the record area declared by `header`.
+pub(crate) fn record_area_limit(header: &[u8], max_bytes: u64) -> (usize, bool) {
+    let declared = le_u32(&header[4..]) as u64 * le_u16(&header[10..]) as u64 + 1;
+    let limit = declared.min(max_bytes).min(usize::MAX as u64) as usize;
+    (limit, declared <= max_bytes)
+}
+
+/// Bytes decompressed per step of a [`RecordStream`].
+const STEP: usize = 1 << 18;
+
+/// The record area of a DBC file, decompressed a few records at a time.
+pub(crate) struct RecordStream {
+    buf: Arc<Vec<u8>>,
+    payload: usize,
+    limit_is_end: bool,
+    stream: Stream,
+    /// Decompressed bytes: a window of already consumed output followed by
+    /// the bytes not yet handed out, which start at `read`.
+    out: Vec<u8>,
+    read: usize,
+    done: bool,
+}
+
+impl RecordStream {
+    /// Bytes decompressed so far.
+    pub(crate) fn produced(&self) -> usize {
+        self.stream.produced()
+    }
+
+    /// Up to `max_records` whole records, without consuming them.  An empty
+    /// slice means the record area ended.
+    pub(crate) fn peek(&mut self, record_len: usize, max_records: usize) -> Result<&[u8], BlastError> {
+        let per_step = (STEP / record_len).max(1);
+        let want = max_records.clamp(1, per_step) * record_len;
+
+        if self.out.len() - self.read < want && !self.done {
+            // Drop consumed output, keeping the window matches can refer to.
+            let cut = self.read.min(self.out.len().saturating_sub(WINDOW));
+            if cut >= STEP {
+                self.out.drain(..cut);
+                self.read -= cut;
+            }
+            while self.out.len() - self.read < want && !self.done {
+                let missing = want - (self.out.len() - self.read);
+                match self.stream.fill(&self.buf[self.payload..], &mut self.out, missing) {
+                    Ok(()) => self.done = self.stream.finished(),
+                    Err(BlastError::OutputLimit) if self.limit_is_end => self.done = true,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        let n = ((self.out.len() - self.read) / record_len).min(max_records);
+        Ok(&self.out[self.read..self.read + n * record_len])
+    }
+
+    /// Mark `bytes` (whole records returned by [`RecordStream::peek`]) as read.
+    pub(crate) fn consume(&mut self, bytes: usize) {
+        self.read += bytes;
+    }
 }
