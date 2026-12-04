@@ -5,7 +5,12 @@
 //! vectors, ...) allocates its own columns and no intermediate table is
 //! built.
 
-use crate::container::DbfData;
+use std::sync::Arc;
+
+use crate::blast::BlastError;
+use crate::container::{
+    record_area_limit, truncated_dbf, Container, DbfData, Packed, RecordStream, Source,
+};
 use crate::Error;
 
 /// Output type of a column.
@@ -143,15 +148,29 @@ pub trait Sink {
 }
 
 /// Position inside the record area, so rows can be read in batches.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Default)]
 pub struct Cursor {
     raw: usize,
     row: usize,
+    /// Decompression state, for a record area that is not held in memory.
+    stream: Option<RecordStream>,
+}
+
+/// Where the records of a [`Table`] are.
+enum Records {
+    Memory(DbfData),
+    Packed(Packed),
 }
 
 /// A parsed DBF header plus the record area it describes.
+///
+/// The record area of a DBC file is not kept in memory: it is decompressed
+/// once to count the rows and settle the column types, and again, a few
+/// records at a time, while the rows are read.
 pub struct Table {
-    data: DbfData,
+    records: Records,
+    container: Container,
+    records_len: usize,
     fields: Vec<Field>,
     columns: Vec<usize>,
     record_len: usize,
@@ -265,13 +284,20 @@ fn parse_date(src: &[u8]) -> Option<i32> {
     Some(era * 146097 + doe - 719468)
 }
 
-impl Table {
-    /// Validate the header of `data` and decide which columns to read and
-    /// with which types.
-    pub fn new(data: DbfData, opts: &ReadOptions) -> Result<Table, Error> {
-        let header = data.header();
-        let records = data.records();
+/// What the header and the options say about a file, before its records
+/// are looked at.
+struct Plan {
+    fields: Vec<Field>,
+    columns: Vec<usize>,
+    /// Numeric fields whose type depends on the values: indexes into `fields`.
+    infer: Vec<usize>,
+    record_len: usize,
+    declared_records: u32,
+    unmatched_select: Vec<String>,
+}
 
+impl Plan {
+    fn new(header: &[u8], opts: &ReadOptions) -> Result<Plan, Error> {
         if header.len() < 32 {
             return Err(Error::Header("Invalid DBF header: too small.".into()));
         }
@@ -309,30 +335,6 @@ impl Table {
             )));
         }
 
-        let mut warnings = Vec::new();
-        let mut n_records = declared_records as usize;
-        let available = (records.len() / record_len).min(u32::MAX as usize);
-        if available < n_records {
-            warnings.push(format!(
-                "DBF declares {n_records} records but only {available} are present; reading {available}."
-            ));
-            n_records = available;
-        }
-
-        // Deleted records ('*' flag) are skipped; n_max counts live records.
-        let n_max = opts.n_max.unwrap_or(u64::MAX);
-        let mut n_scan = 0usize;
-        let mut n_rows = 0usize;
-        for r in 0..n_records {
-            if n_rows as u64 >= n_max {
-                break;
-            }
-            n_scan = r + 1;
-            if records[r * record_len] != b'*' {
-                n_rows += 1;
-            }
-        }
-
         let select: Vec<String> = opts
             .select
             .iter()
@@ -347,6 +349,7 @@ impl Table {
 
         let mut fields = Vec::with_capacity(n_fields);
         let mut columns = Vec::new();
+        let mut infer = Vec::new();
         let mut upper_names = Vec::new();
         let mut offset = 1usize;
 
@@ -369,10 +372,12 @@ impl Table {
                         b'L' => ColType::Logical,
                         b'D' if opts.parse_dates => ColType::Date,
                         b'D' => ColType::Character,
-                        b'N' | b'F' if opts.guess_types => {
-                            infer_numeric(&field, records, n_scan, record_len)
-                        }
                         b'N' | b'F' if dec > 0 => ColType::Double,
+                        b'N' | b'F' if opts.guess_types => {
+                            // Integer unless some value needs a double.
+                            infer.push(i);
+                            ColType::Integer
+                        }
                         b'N' | b'F' => ColType::Integer,
                         _ => ColType::Character,
                     },
@@ -392,19 +397,177 @@ impl Table {
             }
         }
 
-        Ok(Table {
-            data,
+        Ok(Plan { fields, columns, infer, record_len, declared_records, unmatched_select })
+    }
+}
+
+/// One pass over the records: counts the rows to read and finds the numeric
+/// fields that need a double.  Deleted records (`*` flag) are skipped and
+/// `n_max` counts live records.
+struct Scan {
+    n_max: u64,
+    n_scan: usize,
+    n_rows: usize,
+    /// Fields still taken for integers: (index, offset, length).
+    pending: Vec<(usize, usize, usize)>,
+    doubles: Vec<usize>,
+}
+
+impl Scan {
+    fn new(plan: &Plan, opts: &ReadOptions) -> Scan {
+        let pending = plan
+            .infer
+            .iter()
+            .map(|&i| (i, plan.fields[i].offset, plan.fields[i].len as usize))
+            .collect();
+        Scan {
+            n_max: opts.n_max.unwrap_or(u64::MAX),
+            n_scan: 0,
+            n_rows: 0,
+            pending,
+            doubles: Vec::new(),
+        }
+    }
+
+    /// Look at the whole records in `chunk`, which follow the ones already
+    /// seen.
+    fn feed(&mut self, chunk: &[u8], record_len: usize) {
+        for rec in chunk.chunks_exact(record_len) {
+            if self.n_rows as u64 >= self.n_max {
+                return;
+            }
+            self.n_scan += 1;
+            if rec[0] == b'*' {
+                continue;
+            }
+            self.n_rows += 1;
+
+            let doubles = &mut self.doubles;
+            self.pending.retain(|&(i, offset, len)| {
+                let t = until_nul(trim(&rec[offset..offset + len]));
+                let double = !t.is_empty()
+                    && (t.iter().any(|&b| b == b'.' || b == b'e' || b == b'E')
+                        || parse_int(t).is_none());
+                if double {
+                    doubles.push(i);
+                }
+                !double
+            });
+        }
+    }
+}
+
+impl Table {
+    /// Validate the header of `data` and decide which columns to read and
+    /// with which types.
+    pub fn new(data: DbfData, opts: &ReadOptions) -> Result<Table, Error> {
+        let plan = Plan::new(data.header(), opts)?;
+        Table::from_memory(data, plan, opts)
+    }
+
+    /// Same as [`Table::new`], for a file whose record area may still be
+    /// compressed.
+    pub(crate) fn from_source(source: Source, opts: &ReadOptions) -> Result<Table, Error> {
+        let (buf, header_len, offsets, max_bytes) = match source {
+            Source::Memory(data) => return Table::new(data, opts),
+            Source::Packed { buf, header_len, offsets, max_bytes } => {
+                (buf, header_len, offsets, max_bytes)
+            }
+        };
+
+        let plan = Plan::new(&buf[..header_len], opts)?;
+        let record_len = plan.record_len;
+        let (limit, limit_is_end) = record_area_limit(&buf[..header_len], max_bytes);
+        let buf = Arc::new(buf);
+        let mut failure = BlastError::OutOfInput;
+
+        for payload in offsets {
+            let packed = Packed { buf: Arc::clone(&buf), payload, limit, limit_is_end };
+            let mut scan = Scan::new(&plan, opts);
+            let mut stream = packed.records();
+            let result = loop {
+                match stream.peek(record_len, usize::MAX) {
+                    Ok([]) => break Ok(()),
+                    Ok(chunk) => {
+                        let n = chunk.len();
+                        scan.feed(chunk, record_len);
+                        stream.consume(n);
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            match result {
+                Ok(()) => {
+                    let records_len = stream.produced();
+                    drop(stream);
+                    return Ok(Table::finish(
+                        Records::Packed(packed),
+                        Container::Dbc,
+                        records_len,
+                        plan,
+                        scan,
+                        opts,
+                    ));
+                }
+                Err(BlastError::OutputLimit) => return Err(Error::TooLarge { max_bytes }),
+                Err(e) => failure = e,
+            }
+        }
+
+        // Not a DBC: a truncated plain DBF.  Read what is there.
+        let buf = Arc::try_unwrap(buf).unwrap_or_else(|shared| (*shared).clone());
+        match truncated_dbf(buf, header_len) {
+            Ok(data) => Table::from_memory(data, plan, opts),
+            Err(_) => Err(Error::Blast { code: failure.code(), record_area: true }),
+        }
+    }
+
+    fn from_memory(data: DbfData, plan: Plan, opts: &ReadOptions) -> Result<Table, Error> {
+        let records = data.records();
+        let n_records = (plan.declared_records as usize).min(records.len() / plan.record_len);
+        let mut scan = Scan::new(&plan, opts);
+        scan.feed(&records[..n_records * plan.record_len], plan.record_len);
+        let (container, records_len) = (data.container(), records.len());
+        Ok(Table::finish(Records::Memory(data), container, records_len, plan, scan, opts))
+    }
+
+    fn finish(
+        records: Records,
+        container: Container,
+        records_len: usize,
+        plan: Plan,
+        scan: Scan,
+        opts: &ReadOptions,
+    ) -> Table {
+        let Plan { mut fields, columns, record_len, declared_records, unmatched_select, .. } = plan;
+        for i in scan.doubles {
+            fields[i].col_type = Some(ColType::Double);
+        }
+
+        let mut warnings = Vec::new();
+        let n_records = declared_records as usize;
+        let available = (records_len / record_len).min(u32::MAX as usize);
+        if available < n_records {
+            warnings.push(format!(
+                "DBF declares {n_records} records but only {available} are present; reading {available}."
+            ));
+        }
+
+        Table {
+            records,
+            container,
+            records_len,
             fields,
             columns,
             record_len,
-            n_scan,
-            n_rows,
+            n_scan: scan.n_scan,
+            n_rows: scan.n_rows,
             declared_records,
             trim_ws: opts.trim_ws,
             encoding: opts.encoding,
             warnings,
             unmatched_select,
-        })
+        }
     }
 
     /// All fields declared in the header, selected or not.
@@ -446,85 +609,109 @@ impl Table {
         &self.unmatched_select
     }
 
-    pub fn data(&self) -> &DbfData {
-        &self.data
+    /// How the file was recognised.
+    pub fn container(&self) -> Container {
+        self.container
+    }
+
+    /// Size in bytes of the uncompressed record area.
+    pub fn records_len(&self) -> usize {
+        self.records_len
     }
 
     /// Decode up to `max_rows` rows starting at `cursor`, pushing the values
     /// into `sink`.  Returns the number of rows decoded; 0 means the end.
+    ///
+    /// A cursor belongs to the table it was first used with.
     pub fn read_rows<S: Sink>(&self, cursor: &mut Cursor, max_rows: usize, sink: &mut S) -> usize {
-        let records = self.data.records();
         let mut done = 0usize;
 
-        while cursor.raw < self.n_scan && cursor.row < self.n_rows && done < max_rows {
-            let start = cursor.raw * self.record_len;
-            let rec = &records[start..start + self.record_len];
-            cursor.raw += 1;
-
-            if rec[0] == b'*' {
-                continue;
-            }
-
-            for (c, &fi) in self.columns.iter().enumerate() {
-                let f = &self.fields[fi];
-                let raw = &rec[f.offset..f.offset + f.len as usize];
-
-                match f.col_type {
-                    Some(ColType::Integer) => sink.int(c, done, parse_int(until_nul(trim(raw)))),
-                    Some(ColType::Double) => {
-                        sink.double(c, done, parse_double(until_nul(trim(raw))))
+        match &self.records {
+            Records::Memory(data) => {
+                let records = data.records();
+                while cursor.raw < self.n_scan && cursor.row < self.n_rows && done < max_rows {
+                    let start = cursor.raw * self.record_len;
+                    let rec = &records[start..start + self.record_len];
+                    cursor.raw += 1;
+                    if rec[0] == b'*' {
+                        continue;
                     }
-                    Some(ColType::Logical) => {
-                        let v = match trim(raw).first() {
-                            Some(b'Y' | b'y' | b'T' | b't') => Some(true),
-                            Some(b'N' | b'n' | b'F' | b'f') => Some(false),
-                            _ => None,
-                        };
-                        sink.logical(c, done, v);
-                    }
-                    Some(ColType::Date) => {
-                        let v = if f.dbf_type == b'D' {
-                            parse_date(trim(raw))
-                        } else {
-                            let t = until_nul(trim(raw));
-                            if t.len() == 8 { parse_date(t) } else { None }
-                        };
-                        sink.date(c, done, v);
-                    }
-                    Some(ColType::Character) | None => {
-                        let t = if self.trim_ws { trim(raw) } else { raw };
-                        sink.text(c, done, until_nul(t));
-                    }
+                    self.decode_record(rec, done, sink);
+                    done += 1;
+                    cursor.row += 1;
                 }
             }
+            Records::Packed(packed) => {
+                if cursor.stream.is_none() {
+                    if cursor.raw != 0 {
+                        return 0;
+                    }
+                    cursor.stream = Some(packed.records());
+                }
+                let Some(stream) = cursor.stream.as_mut() else { return 0 };
 
-            done += 1;
-            cursor.row += 1;
+                while cursor.raw < self.n_scan && cursor.row < self.n_rows && done < max_rows {
+                    // The first pass already decompressed these records, so
+                    // an error here cannot happen; stop if it does.
+                    let chunk = match stream.peek(self.record_len, self.n_scan - cursor.raw) {
+                        Ok(chunk) if !chunk.is_empty() => chunk,
+                        _ => break,
+                    };
+                    let mut used = 0usize;
+                    for rec in chunk.chunks_exact(self.record_len) {
+                        if cursor.row >= self.n_rows || done >= max_rows {
+                            break;
+                        }
+                        used += 1;
+                        if rec[0] == b'*' {
+                            continue;
+                        }
+                        self.decode_record(rec, done, sink);
+                        done += 1;
+                        cursor.row += 1;
+                    }
+                    cursor.raw += used;
+                    stream.consume(used * self.record_len);
+                }
+            }
         }
         done
     }
-}
 
-/// Scan the first `n_scan` records (deleted ones skipped) of a numeric
-/// field: integer unless some value needs a double.
-fn infer_numeric(field: &Field, records: &[u8], n_scan: usize, record_len: usize) -> ColType {
-    if field.dec > 0 {
-        return ColType::Double;
+    /// Push the selected fields of one live record into `sink` as row `row`.
+    #[inline]
+    fn decode_record<S: Sink>(&self, rec: &[u8], row: usize, sink: &mut S) {
+        for (c, &fi) in self.columns.iter().enumerate() {
+            let f = &self.fields[fi];
+            let raw = &rec[f.offset..f.offset + f.len as usize];
+
+            match f.col_type {
+                Some(ColType::Integer) => sink.int(c, row, parse_int(until_nul(trim(raw)))),
+                Some(ColType::Double) => sink.double(c, row, parse_double(until_nul(trim(raw)))),
+                Some(ColType::Logical) => {
+                    let v = match trim(raw).first() {
+                        Some(b'Y' | b'y' | b'T' | b't') => Some(true),
+                        Some(b'N' | b'n' | b'F' | b'f') => Some(false),
+                        _ => None,
+                    };
+                    sink.logical(c, row, v);
+                }
+                Some(ColType::Date) => {
+                    let v = if f.dbf_type == b'D' {
+                        parse_date(trim(raw))
+                    } else {
+                        let t = until_nul(trim(raw));
+                        if t.len() == 8 { parse_date(t) } else { None }
+                    };
+                    sink.date(c, row, v);
+                }
+                Some(ColType::Character) | None => {
+                    let t = if self.trim_ws { trim(raw) } else { raw };
+                    sink.text(c, row, until_nul(t));
+                }
+            }
+        }
     }
-    for r in 0..n_scan {
-        let rec = &records[r * record_len..];
-        if rec[0] == b'*' {
-            continue;
-        }
-        let t = until_nul(trim(&rec[field.offset..field.offset + field.len as usize]));
-        if t.is_empty() {
-            continue;
-        }
-        if t.iter().any(|&b| b == b'.' || b == b'e' || b == b'E') || parse_int(t).is_none() {
-            return ColType::Double;
-        }
-    }
-    ColType::Integer
 }
 
 /// A decoded column, for callers that just want the data in memory.

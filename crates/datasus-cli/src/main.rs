@@ -291,7 +291,7 @@ fn schema(args: &SchemaArgs) -> Result<()> {
         eprintln!("warning: {w}");
     }
     println!("file:      {}", args.input.display());
-    println!("container: {:?}", table.data().container());
+    println!("container: {:?}", table.container());
     println!(
         "records:   {} declared, {} to read",
         table.declared_records(),

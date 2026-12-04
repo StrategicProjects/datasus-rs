@@ -82,6 +82,11 @@ let columns = table.collect();           // Vec<ColumnData>
 To fill your own buffers without an intermediate copy, implement
 `datasus_core::Sink` and call `Table::read_rows`.
 
+The record area of a `.dbc` file is never held in memory. It is decompressed
+once to count the rows and settle the column types, and again, a few records
+at a time, while the rows are read, so peak memory is the size of what you
+build from the rows plus the compressed file.
+
 ## Behaviour (same as datasusr 0.1.1)
 
 - Records flagged as deleted (`*`) are dropped; `n_max` counts live records.
@@ -108,6 +113,21 @@ Known differences from the C reader:
 - With `encoding = "utf-8"`, invalid sequences become U+FFFD.
 - A numeric field holding `0x1A` or `nan(...)` is null: only decimal numbers are numbers. The C
   reader reads them as numbers because `strtod()` accepts them. This does not occur in DATASUS files.
+
+## Changes
+
+### 0.2.0
+
+- The record area of a `.dbc` file is decompressed in a stream instead of
+  into one buffer. Reading the 1.3 million outpatient records of
+  `PAPE2401.dbc` into R went from a peak of 1241 MB to 758 MB; the second
+  decompression pass makes a full read 15 to 25% slower. Values, types,
+  warnings and errors are unchanged, with one exception: a file with both an
+  invalid header and a corrupt record area now reports the header.
+- New `blast::Stream`, which decompresses a PKWare DCL stream in pieces.
+- `Table::container()` and `Table::records_len()` replace `Table::data()`.
+  `Cursor` is no longer `Copy`. `decode()` still returns the whole record
+  area in memory, for callers that want the uncompressed bytes.
 
 ## Validation
 

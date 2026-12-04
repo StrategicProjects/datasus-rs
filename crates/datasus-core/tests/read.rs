@@ -72,7 +72,7 @@ fn basic() -> Vec<u8> {
 #[test]
 fn happy_path() {
     let t = read(basic(), &opts());
-    assert_eq!(t.data().container(), Container::PlainDbf);
+    assert_eq!(t.container(), Container::PlainDbf);
     assert_eq!(names(&t), ["NAME", "CNT", "VAL", "RATE", "DT", "OK"]);
     assert_eq!(t.n_rows(), 3);
     let c = t.collect();
@@ -248,7 +248,7 @@ fn truncated_plain_dbf() {
     let mut p = make_dbf(&[F("ID", b'N', 3, 0)], &recs, None, None);
     p.truncate(65 + 4 * 2 + 2); // header + 2.5 records, no EOF marker
     let t = read(p, &opts());
-    assert_eq!(t.data().container(), Container::TruncatedDbf);
+    assert_eq!(t.container(), Container::TruncatedDbf);
     assert!(t.warnings()[0].contains("declares 4 records but only 2 are present"));
     assert_eq!(t.collect()[0], ColumnData::Integer(vec![Some(1), Some(2)]));
 }
@@ -288,7 +288,7 @@ fn tiny_dbc_with_and_without_crc() {
     for crc in [&[0u8; 4][..], &[][..]] {
         let dbc = [hdr, crc, &payload].concat();
         let t = read(dbc, &opts());
-        assert_eq!(t.data().container(), Container::Dbc);
+        assert_eq!(t.container(), Container::Dbc);
         assert_eq!(t.collect()[0], s(&["X"]));
     }
 }
@@ -297,7 +297,7 @@ fn tiny_dbc_with_and_without_crc() {
 fn whole_file_dbc() {
     let plain = make_dbf(&[F("X", b'C', 1, 0)], &[b" A", b" B"], None, None);
     let t = read(dcl_literals(&plain), &opts());
-    assert_eq!(t.data().container(), Container::WholeFileDbc);
+    assert_eq!(t.container(), Container::WholeFileDbc);
     assert_eq!(t.collect()[0], s(&["A", "B"]));
 }
 
@@ -386,4 +386,88 @@ fn batches() {
     assert_eq!(t.read_rows(&mut cur, 2, &mut sink), 1);
     assert_eq!(t.read_rows(&mut cur, 2, &mut sink), 0);
     assert_eq!(sink.0, [(0, 2), (1, 4), (0, 5)]);
+}
+
+#[test]
+fn stream_in_pieces_matches_blast() {
+    use datasus_core::blast::{blast, Stream, WINDOW};
+
+    let payload = dcl_bomb(40);
+    let mut whole = Vec::new();
+    blast(&payload, &mut whole, usize::MAX).unwrap();
+
+    // Ask for a few bytes at a time and keep only the window in the buffer.
+    let mut stream = Stream::new(usize::MAX);
+    let mut out = Vec::new();
+    let mut pieces = Vec::new();
+    let mut taken = 0;
+    while !stream.finished() {
+        stream.fill(&payload, &mut out, 7).unwrap();
+        pieces.extend_from_slice(&out[taken..]);
+        let cut = out.len().saturating_sub(WINDOW);
+        out.drain(..cut);
+        taken = out.len();
+    }
+    assert_eq!(stream.produced(), whole.len());
+    assert_eq!(pieces, whole);
+
+    // The output limit is the same as in one piece.
+    let mut stream = Stream::new(100);
+    let mut out = Vec::new();
+    assert!(stream.fill(&payload, &mut out, usize::MAX).is_err());
+    assert_eq!(out.len(), 100);
+}
+
+#[test]
+fn large_dbc_is_read_without_holding_the_records() {
+    use datasus_core::Cursor;
+
+    // 2-byte records (flag + one blank character), a few megabytes of them:
+    // the record area is decompressed in many steps.
+    let copies = 8000;
+    let n_records = (3 + 518 * copies) / 2;
+    let mut hdr = make_dbf(&[F("X", b'C', 1, 0)], &[b" A"], Some(n_records as u32), None);
+    hdr.truncate(65);
+    let dbc = [&hdr[..], &[0u8; 4][..], &dcl_bomb(copies)].concat();
+
+    let t = read(dbc.clone(), &opts());
+    assert_eq!(t.container(), Container::Dbc);
+    assert_eq!(t.n_rows(), n_records);
+    assert_eq!(t.records_len(), n_records * 2 + 1);
+    assert!(t.warnings().is_empty());
+
+    struct Count(usize);
+    impl datasus_core::Sink for Count {
+        fn int(&mut self, _: usize, _: usize, _: Option<i32>) {}
+        fn double(&mut self, _: usize, _: usize, _: Option<f64>) {}
+        fn logical(&mut self, _: usize, _: usize, _: Option<bool>) {}
+        fn date(&mut self, _: usize, _: usize, _: Option<i32>) {}
+        fn text(&mut self, _: usize, _: usize, raw: &[u8]) {
+            assert!(raw.is_empty());
+            self.0 += 1;
+        }
+    }
+    let mut cur = Cursor::default();
+    let mut sink = Count(0);
+    let mut batches = 0;
+    while t.read_rows(&mut cur, 100_000, &mut sink) > 0 {
+        batches += 1;
+    }
+    assert_eq!(sink.0, n_records);
+    assert_eq!(batches, n_records.div_ceil(100_000));
+
+    // n_max stops the read early; a second cursor starts over.
+    let few = ReadOptions { n_max: Some(5), ..opts() };
+    let t = read(dbc.clone(), &few);
+    assert_eq!(t.n_rows(), 5);
+    assert_eq!(t.collect()[0], s(&["", "", "", "", ""]));
+    assert_eq!(t.collect()[0], s(&["", "", "", "", ""]));
+
+    // Fewer records than declared: warned, and only those are read.
+    let mut hdr = make_dbf(&[F("X", b'C', 1, 0)], &[b" A"], Some(n_records as u32 + 10), None);
+    hdr.truncate(65);
+    let short = [&hdr[..], &[0u8; 4][..], &dcl_bomb(copies)].concat();
+    let t = read(short, &opts());
+    assert_eq!(t.n_rows(), n_records);
+    assert_eq!(t.warnings().len(), 1);
 }
