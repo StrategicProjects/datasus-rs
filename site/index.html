@@ -375,27 +375,27 @@ println!(<span class="c-str">"{} rows x {} columns"</span>,
       <p class="sub">Time to read a whole file into memory, every column, on one macOS arm64 laptop. Lower is better.</p>
       <div class="viz">
         <h3>Seconds to read a file</h3>
-        <p class="cap">Best of three runs, except <code>pyreaddbc</code> + <code>dbfread</code> (one run, second file only). datasuspy is version 0.2.0, measured in December 2026; the other two were measured in November 2026.</p>
+        <p class="cap">Best of three runs, except <code>pyreaddbc</code> + <code>dbfread</code> (one run, second file only). datasuspy is version 0.3.0 and datasusr 0.2.1, measured in December 2026; <code>pyreaddbc</code> was measured in November 2026.</p>
         <div class="legend">
           <span><i class="key k2"></i>datasuspy → pyarrow</span>
-          <span><i class="key k1"></i>datasusr 0.1.1 (C reader) → R</span>
+          <span><i class="key k1"></i>datasusr 0.2.1 (this core) → R</span>
           <span><i class="key k3"></i>pyreaddbc + dbfread → pandas</span>
         </div>
-        <div class="bars" role="img" aria-label="Bar chart of reading times. SPPE2601.dbc: datasuspy 0.98 seconds, datasusr 2.38 seconds. PFPE2402.dbc: datasuspy 0.43 seconds, datasusr 1.31 seconds, pyreaddbc with dbfread 4.59 seconds.">
+        <div class="bars" role="img" aria-label="Bar chart of reading times. SPPE2601.dbc: datasuspy 0.99 seconds, datasusr 1.02 seconds. PFPE2402.dbc: datasuspy 0.43 seconds, datasusr 0.64 seconds, pyreaddbc with dbfread 4.59 seconds.">
           <div>
             <div class="file">SPPE2601.dbc <small>· about 790 thousand rows × 37 columns</small></div>
-            <div class="bar-row"><span>datasuspy</span><div class="track"><i class="k2" style="width:21.4%"></i></div><b>0.98</b></div>
-            <div class="bar-row"><span>datasusr (C)</span><div class="track"><i class="k1" style="width:51.9%"></i></div><b>2.38</b></div>
+            <div class="bar-row"><span>datasuspy</span><div class="track"><i class="k2" style="width:21.6%"></i></div><b>0.99</b></div>
+            <div class="bar-row"><span>datasusr</span><div class="track"><i class="k1" style="width:22.2%"></i></div><b>1.02</b></div>
           </div>
           <div>
             <div class="file">PFPE2402.dbc <small>· 208 thousand rows × 40 columns</small></div>
             <div class="bar-row"><span>datasuspy</span><div class="track"><i class="k2" style="width:9.4%"></i></div><b>0.43</b></div>
-            <div class="bar-row"><span>datasusr (C)</span><div class="track"><i class="k1" style="width:28.5%"></i></div><b>1.31</b></div>
+            <div class="bar-row"><span>datasusr</span><div class="track"><i class="k1" style="width:13.9%"></i></div><b>0.64</b></div>
             <div class="bar-row"><span>pyreaddbc + dbfread</span><div class="track"><i class="k3" style="width:100%"></i></div><b>4.59</b></div>
           </div>
         </div>
       </div>
-      <p class="note">The comparison with R is not like for like: R pays for creating its own strings, Arrow does not. With the same destination, datasusr on version 0.1.0 of this core read 14 real files 1.5 to 1.9 times faster than its C reader. Version 0.2.0 no longer holds the uncompressed file in memory, which takes 15 to 25% longer and, on the first file above, lowers the peak memory of datasuspy from 549 MB to 365 MB. The command line, which also compresses and writes the Parquet file, took 1.44 s and 0.59 s on the two files above (best of three).</p>
+      <p class="note">R and Python are close because the two do different work: R pays for creating its own strings, Arrow does not, while datasuspy still decompresses the file twice to know the column types before the first row. Since version 0.3.0 the core can also read in one pass, which is what datasusr 0.2.1 uses: with its previous C reader (0.1.1) the same two files took 2.38 s and 1.31 s. No version since 0.2.0 holds the uncompressed file in memory; on the first file above the peak memory of datasuspy is 365 MB. In R, datasusr 0.2.1 reads these and three other files 1.4 to 2.4 times faster than the other two packages that read <code>.dbc</code> (<a href="https://strategicprojects.github.io/datasusr/articles/comparison.html">comparison</a>). The command line, which also compresses and writes the Parquet file, took 1.44 s and 0.59 s on the two files above (best of three, version 0.2.0).</p>
     </div>
   </section>
 
