@@ -1,7 +1,7 @@
 # datasus-rs — notas para o Claude Code
 
 Leitor de arquivos `.dbc`/`.dbf` do DATASUS em Rust, compartilhado por três front ends. Repositório
-`StrategicProjects/datasus-rs`; 0.2.0 publicada em 2026-12-04 (crates.io, PyPI, Homebrew, Zenodo); a 0.1.0 é de 2026-11-18.
+`StrategicProjects/datasus-rs`; 0.3.0 e 0.2.0 publicadas em 2026-12-04 (crates.io, PyPI, Homebrew, Zenodo); a 0.1.0 é de 2026-11-18.
 
 - `crates/datasus-core` — port do leitor C do pacote R `datasusr` (`~/Github/datasusr/src`): `blast.rs`
   (PKWare DCL), `container.rs` (detecção DBC/DBF), `dbf.rs` (tipos, parser, trait `Sink`). **Sem
@@ -66,6 +66,12 @@ Uma versão publicada não pode ser reutilizada em nenhum desses registros.
   Hipótese não confirmada: o Pages identifica o deployment pelo SHA, então um commit novo em `site/**` ajuda.
 
 ## Decisões
+
+- 0.3.0: `OnePass` (`open_one_pass`) lê um DBC descomprimindo uma vez só; é o que o `datasusr` usa. O número
+  de linhas é teto até o fim (`max_rows`), coluna numérica começa inteira e pode ser promovida
+  (`Step::Promoted`), e `Step::Restart` avisa que o layout era outro. `Table` (duas passadas) continua sendo
+  o leitor do Arrow, da CLI e do Python, que precisam do esquema antes da primeira linha. Os testes de
+  `tests/read.rs` comparam os dois leitores em todo caso (`read()`): mudança num precisa bater no outro.
 
 - Desde a 0.2.0 a área de registros de um DBC não fica na memória: `Table` descomprime em fluxo duas vezes
   (`Scan` conta linhas e decide tipos; `read_rows` lê), com `blast::Stream` + `RecordStream` (janela de

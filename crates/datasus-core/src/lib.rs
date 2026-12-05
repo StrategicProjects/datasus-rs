@@ -29,7 +29,8 @@ use std::path::Path;
 
 pub use container::{decode, decode_with_limit, Container, DbfData, DEFAULT_MAX_DECOMPRESSED};
 pub use dbf::{
-    repair_names, ColType, ColumnData, Cursor, Encoding, Field, ReadOptions, Sink, Table,
+    repair_names, ColType, ColumnData, Cursor, Encoding, Field, OnePass, ReadOptions, Sink, Step,
+    Table,
 };
 
 #[derive(Debug)]
@@ -84,6 +85,11 @@ impl From<std::io::Error> for Error {
 /// Read and decode a `.dbc`/`.dbf` file and plan how to read it.
 pub fn open(path: impl AsRef<Path>, opts: &ReadOptions) -> Result<Table, Error> {
     from_bytes(std::fs::read(path)?, opts)
+}
+
+/// Same as [`open`], reading the file in one pass; see [`OnePass`].
+pub fn open_one_pass(path: impl AsRef<Path>, opts: &ReadOptions) -> Result<OnePass, Error> {
+    OnePass::from_bytes(std::fs::read(path)?, opts)
 }
 
 /// Same as [`open`], for a file already in memory.

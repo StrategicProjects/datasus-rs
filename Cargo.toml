@@ -5,7 +5,7 @@ members = ["crates/datasus-core", "crates/datasus-arrow", "crates/datasus-cli", 
 default-members = ["crates/datasus-core", "crates/datasus-arrow", "crates/datasus-cli"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
@@ -20,8 +20,8 @@ authors = [
 repository = "https://github.com/StrategicProjects/datasus-rs"
 
 [workspace.dependencies]
-datasus-core = { path = "crates/datasus-core", version = "0.2.0" }
-datasus-arrow = { path = "crates/datasus-arrow", version = "0.2.0" }
+datasus-core = { path = "crates/datasus-core", version = "0.3.0" }
+datasus-arrow = { path = "crates/datasus-arrow", version = "0.3.0" }
 arrow-array = "60"
 arrow-schema = "60"
 arrow-csv = "60"

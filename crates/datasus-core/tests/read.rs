@@ -32,8 +32,25 @@ fn make_dbf(fields: &[F], records: &[&[u8]], n_records: Option<u32>, record_len:
     buf
 }
 
+/// Read with [`Table`], and check that [`OnePass`] gives the same answer.
 fn read(bytes: Vec<u8>, opts: &ReadOptions) -> Table {
-    from_bytes(bytes, opts).unwrap()
+    let table = from_bytes(bytes.clone(), opts).unwrap();
+
+    let mut one = datasus_core::OnePass::from_bytes(bytes, opts).unwrap();
+    let columns = one.collect().unwrap();
+    assert_eq!(columns, table.collect());
+    assert_eq!(one.rows(), table.n_rows());
+    assert!(one.rows() <= one.max_rows() || table.n_rows() == 0);
+    assert_eq!(one.container(), table.container());
+    assert_eq!(one.warnings(), table.warnings());
+    assert_eq!(one.unmatched_select(), table.unmatched_select());
+    assert_eq!(one.records_len(), table.records_len());
+    let types = |fields: Vec<&datasus_core::Field>| -> Vec<Option<ColType>> {
+        fields.iter().map(|f| f.col_type).collect()
+    };
+    assert_eq!(types(one.columns()), types(table.columns().collect()));
+
+    table
 }
 
 fn opts() -> ReadOptions {
@@ -470,4 +487,101 @@ fn large_dbc_is_read_without_holding_the_records() {
     let t = read(short, &opts());
     assert_eq!(t.n_rows(), n_records);
     assert_eq!(t.warnings().len(), 1);
+}
+
+/// A DBC whose record area is `records`, stored as literals.
+fn literal_dbc(fields: &[F], records: &[&[u8]], declared: Option<u32>) -> Vec<u8> {
+    let plain = make_dbf(fields, records, declared, None);
+    let header_len = 32 + 32 * fields.len() + 1;
+    let body: Vec<u8> = records.concat();
+    [&plain[..header_len], &[0u8; 4][..], &dcl_literals(&body)].concat()
+}
+
+#[test]
+fn one_pass_promotes_and_skips() {
+    use datasus_core::{OnePass, Step};
+
+    let f = [F("N", b'N', 4, 0), F("C", b'C', 1, 0), F("M", b'N', 3, 0)];
+    let recs: [&[u8]; 6] =
+        [b"    1a  7", b"*   2b  8", b"     c   ", b"  1.5d  9", b"    4e9e9", b"    5f 10"];
+    let dbc = literal_dbc(&f, &recs, None);
+
+    // Same values and types as the two-pass reader (checked inside `read`).
+    let t = read(dbc.clone(), &opts());
+    assert_eq!(t.n_rows(), 5);
+    assert_eq!(
+        t.collect()[0],
+        ColumnData::Double(vec![Some(1.0), None, Some(1.5), Some(4.0), Some(5.0)])
+    );
+    for n_max in 1..=5 {
+        read(dbc.clone(), &ReadOptions { n_max: Some(n_max), ..opts() });
+    }
+    read(dbc.clone(), &ReadOptions { select: Some(vec!["m".into(), "x".into()]), ..opts() });
+    read(dbc.clone(), &ReadOptions { guess_types: false, ..opts() });
+
+    // The steps: two rows, column 0 promoted, one row, column 2 promoted, the rest.
+    struct Nothing;
+    impl datasus_core::Sink for Nothing {
+        fn int(&mut self, _: usize, _: usize, _: Option<i32>) {}
+        fn double(&mut self, _: usize, _: usize, _: Option<f64>) {}
+        fn logical(&mut self, _: usize, _: usize, _: Option<bool>) {}
+        fn date(&mut self, _: usize, _: usize, _: Option<i32>) {}
+        fn text(&mut self, _: usize, _: usize, _: &[u8]) {}
+    }
+    let mut one = OnePass::from_bytes(dbc.clone(), &opts()).unwrap();
+    assert_eq!(one.max_rows(), 6);
+    let mut steps = Vec::new();
+    loop {
+        let step = one.next(100, &mut Nothing).unwrap();
+        steps.push(step);
+        if step == Step::End {
+            break;
+        }
+    }
+    assert_eq!(
+        steps,
+        [Step::Rows(2), Step::Promoted(0), Step::Rows(1), Step::Promoted(2), Step::Rows(2), Step::End]
+    );
+    assert_eq!(one.rows(), 5);
+
+    // Batches smaller than the runs between promotions.
+    let mut one = OnePass::from_bytes(dbc.clone(), &opts()).unwrap();
+    let mut rows = 0;
+    loop {
+        match one.next(1, &mut Nothing).unwrap() {
+            Step::Rows(n) => {
+                assert_eq!(n, 1);
+                rows += n;
+            }
+            Step::End => break,
+            _ => {}
+        }
+    }
+    assert_eq!(rows, 5);
+
+    // A header declaring more records than the stream holds: warned at the end.
+    let short = literal_dbc(&f, &recs, Some(9));
+    let t = read(short, &opts());
+    assert_eq!(t.warnings().len(), 1);
+}
+
+#[test]
+fn one_pass_errors_like_the_table() {
+    use datasus_core::OnePass;
+
+    let f = [F("X", b'C', 1, 0)];
+    let good = literal_dbc(&f, &[b" A", b" B", b" C"], None);
+
+    // Corrupt the stream after the first record: both readers refuse it.
+    let mut bad = good.clone();
+    let n = bad.len();
+    bad.truncate(n - 3);
+    let two = from_bytes(bad.clone(), &opts()).err().map(|e| e.to_string());
+    let one = OnePass::from_bytes(bad, &opts()).and_then(|mut r| r.collect()).err().map(|e| e.to_string());
+    assert!(two.is_some());
+    assert_eq!(one, two);
+
+    for junk in [vec![0xFF, 0x00, 0x13, 0x37, 0x42], Vec::new()] {
+        assert!(OnePass::from_bytes(junk, &opts()).and_then(|mut r| r.collect()).is_err());
+    }
 }

@@ -636,7 +636,7 @@ impl Table {
                     if rec[0] == b'*' {
                         continue;
                     }
-                    self.decode_record(rec, done, sink);
+                    decode_record(&self.fields, &self.columns, self.trim_ws, rec, done, sink);
                     done += 1;
                     cursor.row += 1;
                 }
@@ -666,7 +666,7 @@ impl Table {
                         if rec[0] == b'*' {
                             continue;
                         }
-                        self.decode_record(rec, done, sink);
+                        decode_record(&self.fields, &self.columns, self.trim_ws, rec, done, sink);
                         done += 1;
                         cursor.row += 1;
                     }
@@ -677,41 +677,439 @@ impl Table {
         }
         done
     }
+}
 
-    /// Push the selected fields of one live record into `sink` as row `row`.
-    #[inline]
-    fn decode_record<S: Sink>(&self, rec: &[u8], row: usize, sink: &mut S) {
-        for (c, &fi) in self.columns.iter().enumerate() {
-            let f = &self.fields[fi];
-            let raw = &rec[f.offset..f.offset + f.len as usize];
+/// Push the selected fields of one live record into `sink` as row `row`.
+#[inline]
+fn decode_record<S: Sink>(
+    fields: &[Field],
+    columns: &[usize],
+    trim_ws: bool,
+    rec: &[u8],
+    row: usize,
+    sink: &mut S,
+) {
+    for (c, &fi) in columns.iter().enumerate() {
+        let f = &fields[fi];
+        let raw = &rec[f.offset..f.offset + f.len as usize];
 
-            match f.col_type {
-                Some(ColType::Integer) => sink.int(c, row, parse_int(until_nul(trim(raw)))),
-                Some(ColType::Double) => sink.double(c, row, parse_double(until_nul(trim(raw)))),
-                Some(ColType::Logical) => {
-                    let v = match trim(raw).first() {
-                        Some(b'Y' | b'y' | b'T' | b't') => Some(true),
-                        Some(b'N' | b'n' | b'F' | b'f') => Some(false),
-                        _ => None,
-                    };
-                    sink.logical(c, row, v);
-                }
-                Some(ColType::Date) => {
-                    let v = if f.dbf_type == b'D' {
-                        parse_date(trim(raw))
-                    } else {
-                        let t = until_nul(trim(raw));
-                        if t.len() == 8 { parse_date(t) } else { None }
-                    };
-                    sink.date(c, row, v);
-                }
-                Some(ColType::Character) | None => {
-                    let t = if self.trim_ws { trim(raw) } else { raw };
-                    sink.text(c, row, until_nul(t));
-                }
+        match f.col_type {
+            Some(ColType::Integer) => sink.int(c, row, parse_int(until_nul(trim(raw)))),
+            Some(ColType::Double) => sink.double(c, row, parse_double(until_nul(trim(raw)))),
+            Some(ColType::Logical) => {
+                let v = match trim(raw).first() {
+                    Some(b'Y' | b'y' | b'T' | b't') => Some(true),
+                    Some(b'N' | b'n' | b'F' | b'f') => Some(false),
+                    _ => None,
+                };
+                sink.logical(c, row, v);
+            }
+            Some(ColType::Date) => {
+                let v = if f.dbf_type == b'D' {
+                    parse_date(trim(raw))
+                } else {
+                    let t = until_nul(trim(raw));
+                    if t.len() == 8 { parse_date(t) } else { None }
+                };
+                sink.date(c, row, v);
+            }
+            Some(ColType::Character) | None => {
+                let t = if trim_ws { trim(raw) } else { raw };
+                sink.text(c, row, until_nul(t));
             }
         }
     }
+}
+
+/// Whether a numeric field value cannot be stored as an integer.
+#[inline]
+fn needs_double(raw: &[u8]) -> bool {
+    let t = until_nul(trim(raw));
+    !t.is_empty()
+        && (t.iter().any(|&b| b == b'.' || b == b'e' || b == b'E') || parse_int(t).is_none())
+}
+
+/// What one call to [`OnePass::next`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// This many rows were pushed into the sink (never 0).
+    Rows(usize),
+    /// A column taken for integers needs doubles from the next row on: its
+    /// index in [`OnePass::columns`].  The values already delivered must be
+    /// converted by the caller.  No row was pushed.
+    Promoted(usize),
+    /// The file turned out to have another layout.  Every row delivered so
+    /// far is void and the column types may have changed: start over.
+    Restart,
+    /// No more rows.
+    End,
+}
+
+/// Where a [`OnePass`] takes its records from.
+enum Mode {
+    /// A DBC record area, decompressed while it is read.
+    Packed {
+        buf: Arc<Vec<u8>>,
+        header_len: usize,
+        /// Payload offsets not tried yet.
+        offsets: Vec<usize>,
+        stream: RecordStream,
+        max_bytes: u64,
+    },
+    /// Records in memory: an ordinary [`Table`].
+    Table { table: Table, cursor: Cursor },
+}
+
+/// A reader that goes over a DBC file once.
+///
+/// [`Table`] decompresses a DBC twice, so that the number of rows and the
+/// column types are known before the first row is read.  `OnePass` reads as
+/// it decompresses and reports what it learns on the way:
+///
+/// - [`OnePass::max_rows`] is an upper bound on the rows, to size buffers;
+///   [`OnePass::rows`] is exact once [`Step::End`] is returned;
+/// - a numeric column starts as integer and may become double
+///   ([`Step::Promoted`]);
+/// - warnings are complete only at the end.
+///
+/// The values are the ones [`Table`] returns for the same options.
+pub struct OnePass {
+    mode: Mode,
+    opts: ReadOptions,
+    fields: Vec<Field>,
+    initial_fields: Vec<Field>,
+    columns: Vec<usize>,
+    infer: Vec<usize>,
+    /// Fields still taken for integers: (field index, offset, length).
+    pending: Vec<(usize, usize, usize)>,
+    record_len: usize,
+    declared_records: u32,
+    unmatched_select: Vec<String>,
+    n_max: u64,
+    rows: usize,
+    /// Whether the caller received rows or promotions in this attempt.
+    delivered: bool,
+    finished: bool,
+    failure: BlastError,
+    records_len: usize,
+    warnings: Vec<String>,
+}
+
+impl OnePass {
+    /// Same as [`crate::from_bytes`], without the first pass over the records.
+    pub fn from_bytes(bytes: Vec<u8>, opts: &ReadOptions) -> Result<OnePass, Error> {
+        let source = crate::container::classify(bytes, crate::DEFAULT_MAX_DECOMPRESSED)?;
+        let (buf, header_len, mut offsets, max_bytes) = match source {
+            Source::Memory(data) => return Ok(OnePass::over(Table::new(data, opts)?, opts)),
+            Source::Packed { buf, header_len, offsets, max_bytes } => {
+                (buf, header_len, offsets, max_bytes)
+            }
+        };
+
+        let plan = Plan::new(&buf[..header_len], opts)?;
+        let buf = Arc::new(buf);
+        offsets.reverse();
+        let payload = offsets.pop().unwrap_or(header_len);
+        let stream = packed(&buf, header_len, payload, max_bytes).records();
+        let pending = pending_of(&plan.infer, &plan.fields);
+        // The caller sizes its buffers with `max_rows`, so no more rows than
+        // that are ever delivered.  No stream expands more than about 190
+        // times, which keeps a header from asking for room the payload
+        // cannot fill.
+        let room = (buf.len() as u64).saturating_mul(256) / plan.record_len as u64;
+        let n_max = opts.n_max.unwrap_or(u64::MAX).min(plan.declared_records as u64).min(room);
+
+        Ok(OnePass {
+            mode: Mode::Packed { buf, header_len, offsets, stream, max_bytes },
+            opts: opts.clone(),
+            initial_fields: plan.fields.clone(),
+            fields: plan.fields,
+            columns: plan.columns,
+            infer: plan.infer,
+            pending,
+            record_len: plan.record_len,
+            declared_records: plan.declared_records,
+            unmatched_select: plan.unmatched_select,
+            n_max,
+            rows: 0,
+            delivered: false,
+            finished: false,
+            failure: BlastError::OutOfInput,
+            records_len: 0,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// A `OnePass` over records that are already in memory.
+    fn over(table: Table, opts: &ReadOptions) -> OnePass {
+        OnePass {
+            opts: opts.clone(),
+            fields: Vec::new(),
+            initial_fields: Vec::new(),
+            columns: Vec::new(),
+            infer: Vec::new(),
+            pending: Vec::new(),
+            record_len: table.record_len,
+            declared_records: table.declared_records,
+            unmatched_select: Vec::new(),
+            n_max: opts.n_max.unwrap_or(u64::MAX),
+            rows: 0,
+            delivered: false,
+            finished: false,
+            failure: BlastError::OutOfInput,
+            records_len: 0,
+            warnings: Vec::new(),
+            mode: Mode::Table { table, cursor: Cursor::default() },
+        }
+    }
+
+    /// All fields declared in the header, selected or not.
+    pub fn fields(&self) -> &[Field] {
+        match &self.mode {
+            Mode::Table { table, .. } => table.fields(),
+            Mode::Packed { .. } => &self.fields,
+        }
+    }
+
+    /// Selected columns, in file order, with their current types.
+    pub fn columns(&self) -> Vec<&Field> {
+        match &self.mode {
+            Mode::Table { table, .. } => table.columns().collect(),
+            Mode::Packed { .. } => self.columns.iter().map(|&i| &self.fields[i]).collect(),
+        }
+    }
+
+    pub fn n_cols(&self) -> usize {
+        match &self.mode {
+            Mode::Table { table, .. } => table.n_cols(),
+            Mode::Packed { .. } => self.columns.len(),
+        }
+    }
+
+    /// Upper bound on the number of rows reading will produce.
+    pub fn max_rows(&self) -> usize {
+        match &self.mode {
+            Mode::Table { table, .. } => table.n_rows(),
+            Mode::Packed { .. } => self.n_max as usize,
+        }
+    }
+
+    /// Rows delivered so far.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Record count declared in the header (includes deleted records).
+    pub fn declared_records(&self) -> u32 {
+        self.declared_records
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        self.opts.encoding
+    }
+
+    /// How the file was recognised.  May change on [`Step::Restart`].
+    pub fn container(&self) -> Container {
+        match &self.mode {
+            Mode::Table { table, .. } => table.container(),
+            Mode::Packed { .. } => Container::Dbc,
+        }
+    }
+
+    /// Size in bytes of the uncompressed record area; for a DBC, known at
+    /// the end.
+    pub fn records_len(&self) -> usize {
+        match &self.mode {
+            Mode::Table { table, .. } => table.records_len(),
+            Mode::Packed { .. } => self.records_len,
+        }
+    }
+
+    /// Non-fatal problems found in the file; complete at the end.
+    pub fn warnings(&self) -> &[String] {
+        match &self.mode {
+            Mode::Table { table, .. } => table.warnings(),
+            Mode::Packed { .. } => &self.warnings,
+        }
+    }
+
+    /// Names in `select` that matched no field.
+    pub fn unmatched_select(&self) -> &[String] {
+        match &self.mode {
+            Mode::Table { table, .. } => table.unmatched_select(),
+            Mode::Packed { .. } => &self.unmatched_select,
+        }
+    }
+
+    /// Decode up to `max_rows` rows into `sink`; see [`Step`].
+    pub fn next<S: Sink>(&mut self, max_rows: usize, sink: &mut S) -> Result<Step, Error> {
+        loop {
+            if let Mode::Table { table, cursor } = &mut self.mode {
+                let n = table.read_rows(cursor, max_rows, sink);
+                self.rows += n;
+                return Ok(if n > 0 { Step::Rows(n) } else { Step::End });
+            }
+            if self.finished {
+                return Ok(Step::End);
+            }
+            let failure = match self.advance(max_rows, sink) {
+                Ok(step) => return Ok(step),
+                Err(e) => e,
+            };
+
+            // The record area did not decompress from this offset.
+            let Mode::Packed { buf, header_len, offsets, stream, max_bytes } = &mut self.mode
+            else {
+                unreachable!()
+            };
+            if failure == BlastError::OutputLimit {
+                return Err(Error::TooLarge { max_bytes: *max_bytes });
+            }
+            self.failure = failure;
+            let had_output = self.delivered;
+            self.fields = self.initial_fields.clone();
+            self.pending = pending_of(&self.infer, &self.fields);
+            self.rows = 0;
+            self.delivered = false;
+
+            if let Some(payload) = offsets.pop() {
+                *stream = packed(buf, *header_len, payload, *max_bytes).records();
+            } else {
+                // Not a DBC: a truncated plain DBF.  Read what is there.
+                let header_len = *header_len;
+                let bytes = (**buf).clone();
+                match truncated_dbf(bytes, header_len) {
+                    Ok(data) => {
+                        let table = Table::new(data, &self.opts)?;
+                        self.mode = Mode::Table { table, cursor: Cursor::default() };
+                    }
+                    Err(_) => {
+                        return Err(Error::Blast { code: self.failure.code(), record_area: true })
+                    }
+                }
+            }
+            if had_output {
+                return Ok(Step::Restart);
+            }
+        }
+    }
+
+    /// Read from the current stream.  An error means the stream is not a
+    /// valid record area.
+    fn advance<S: Sink>(&mut self, max_rows: usize, sink: &mut S) -> Result<Step, BlastError> {
+        let Mode::Packed { stream, .. } = &mut self.mode else { unreachable!() };
+        let record_len = self.record_len;
+        let mut done = 0usize;
+
+        while (self.rows as u64) < self.n_max && done < max_rows {
+            let chunk = stream.peek(record_len, usize::MAX)?;
+            if chunk.is_empty() {
+                break;
+            }
+            let mut used = 0usize;
+            let mut promote = None;
+            for rec in chunk.chunks_exact(record_len) {
+                if self.rows as u64 >= self.n_max || done >= max_rows {
+                    break;
+                }
+                if rec[0] != b'*' {
+                    promote = self
+                        .pending
+                        .iter()
+                        .position(|&(_, offset, len)| needs_double(&rec[offset..offset + len]));
+                    if promote.is_some() {
+                        break;
+                    }
+                    decode_record(&self.fields, &self.columns, self.opts.trim_ws, rec, done, sink);
+                    done += 1;
+                    self.rows += 1;
+                    self.delivered = true;
+                }
+                used += 1;
+            }
+            stream.consume(used * record_len);
+
+            if let Some(at) = promote {
+                // The record that needs the double is read in the next step.
+                self.delivered = true;
+                if done > 0 {
+                    return Ok(Step::Rows(done));
+                }
+                let (field, _, _) = self.pending.remove(at);
+                self.fields[field].col_type = Some(ColType::Double);
+                let column = self.columns.iter().position(|&i| i == field).unwrap_or(0);
+                return Ok(Step::Promoted(column));
+            }
+        }
+
+        if done > 0 && done == max_rows && (self.rows as u64) < self.n_max {
+            self.delivered = true;
+            return Ok(Step::Rows(done));
+        }
+
+        // The rows are all read.  Go to the end of the record area anyway:
+        // a corrupt or short file is reported as [`Table`] reports it.
+        loop {
+            let n = stream.peek(record_len, usize::MAX)?.len();
+            if n == 0 {
+                break;
+            }
+            stream.consume(n);
+        }
+        self.records_len = stream.produced();
+        let declared = self.declared_records as usize;
+        let available = (self.records_len / record_len).min(u32::MAX as usize);
+        if available < declared {
+            self.warnings.push(format!(
+                "DBF declares {declared} records but only {available} are present; reading {available}."
+            ));
+        }
+        self.finished = true;
+        self.delivered = true;
+        Ok(if done > 0 { Step::Rows(done) } else { Step::End })
+    }
+}
+
+impl OnePass {
+    /// Read every row into owned columns (text decoded to UTF-8).
+    pub fn collect(&mut self) -> Result<Vec<ColumnData>, Error> {
+        let mut sink = Collect { cols: empty_columns(&self.columns(), self.max_rows()), encoding: self.encoding() };
+        loop {
+            match self.next(usize::MAX, &mut sink)? {
+                Step::Rows(_) => {}
+                Step::Promoted(c) => {
+                    if let ColumnData::Integer(v) = &mut sink.cols[c] {
+                        let doubles = v.iter().map(|x| x.map(f64::from)).collect();
+                        sink.cols[c] = ColumnData::Double(doubles);
+                    }
+                }
+                Step::Restart => sink.cols = empty_columns(&self.columns(), self.max_rows()),
+                Step::End => return Ok(sink.cols),
+            }
+        }
+    }
+}
+
+fn empty_columns(columns: &[&Field], n: usize) -> Vec<ColumnData> {
+    columns
+        .iter()
+        .map(|f| match f.col_type {
+            Some(ColType::Integer) => ColumnData::Integer(Vec::with_capacity(n)),
+            Some(ColType::Double) => ColumnData::Double(Vec::with_capacity(n)),
+            Some(ColType::Logical) => ColumnData::Logical(Vec::with_capacity(n)),
+            Some(ColType::Date) => ColumnData::Date(Vec::with_capacity(n)),
+            _ => ColumnData::Character(Vec::with_capacity(n)),
+        })
+        .collect()
+}
+
+fn packed(buf: &Arc<Vec<u8>>, header_len: usize, payload: usize, max_bytes: u64) -> Packed {
+    let (limit, limit_is_end) = record_area_limit(&buf[..header_len], max_bytes);
+    Packed { buf: Arc::clone(buf), payload, limit, limit_is_end }
+}
+
+fn pending_of(infer: &[usize], fields: &[Field]) -> Vec<(usize, usize, usize)> {
+    infer.iter().map(|&i| (i, fields[i].offset, fields[i].len as usize)).collect()
 }
 
 /// A decoded column, for callers that just want the data in memory.
