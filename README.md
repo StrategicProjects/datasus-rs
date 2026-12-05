@@ -125,6 +125,22 @@ Known differences from the C reader:
 - A numeric field holding `0x1A` or `nan(...)` is null: only decimal numbers are numbers. The C
   reader reads them as numbers because `strtod()` accepts them. This does not occur in DATASUS files.
 
+## Speed
+
+Seconds to read a whole file, every column, on one macOS arm64 laptop
+(December 2026, best of three):
+
+| File | Rows × columns | datasuspy 0.3.0 → Arrow | datasusr 0.2.1 → R |
+|---|---|---|---|
+| `SPPE2601.dbc` | 792,024 × 37 | 0.99 | 1.02 |
+| `PFPE2402.dbc` | 207,921 × 40 | 0.43 | 0.64 |
+
+The two do different work: R creates its own strings, Arrow does not;
+datasuspy uses `Table` (two passes), datasusr uses `OnePass`. Neither holds
+the uncompressed file in memory. The R package compares itself with the other
+R readers in its
+[comparison article](https://strategicprojects.github.io/datasusr/articles/comparison.html).
+
 ## Changes
 
 ### 0.3.0
@@ -133,8 +149,8 @@ Known differences from the C reader:
   instead of twice. It delivers rows as it goes and reports on the way what
   `Table` knows up front: the row count is an upper bound until the end, and
   a numeric column starts as integer and is promoted to double when a value
-  requires it. It returns the same values as `Table`; datasusr reads 15 to
-  40% faster with it, at the same peak memory.
+  requires it. It returns the same values as `Table`; datasusr reads a whole
+  file about 16% faster with it, at the same peak memory.
 - `Table` is unchanged. Use it when the column types must be known before
   the first row, as when writing Arrow or Parquet.
 

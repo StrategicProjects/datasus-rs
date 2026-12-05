@@ -375,27 +375,27 @@ println!(<span class="c-str">"{} linhas x {} colunas"</span>,
       <p class="sub">Tempo para ler um arquivo inteiro para a memória, com todas as colunas, num notebook macOS arm64. Menor é melhor.</p>
       <div class="viz">
         <h3>Segundos para ler um arquivo</h3>
-        <p class="cap">Melhor de três execuções, exceto <code>pyreaddbc</code> + <code>dbfread</code> (uma execução, só no segundo arquivo). O datasuspy é a versão 0.2.0, medida em dezembro de 2026; os outros dois foram medidos em novembro de 2026.</p>
+        <p class="cap">Melhor de três execuções, exceto <code>pyreaddbc</code> + <code>dbfread</code> (uma execução, só no segundo arquivo). O datasuspy é a versão 0.3.0 e o datasusr a 0.2.1, medidos em dezembro de 2026; o <code>pyreaddbc</code> foi medido em novembro de 2026.</p>
         <div class="legend">
           <span><i class="key k2"></i>datasuspy → pyarrow</span>
-          <span><i class="key k1"></i>datasusr 0.1.1 (leitor C) → R</span>
+          <span><i class="key k1"></i>datasusr 0.2.1 (este núcleo) → R</span>
           <span><i class="key k3"></i>pyreaddbc + dbfread → pandas</span>
         </div>
-        <div class="bars" role="img" aria-label="Gráfico de barras dos tempos de leitura. SPPE2601.dbc: datasuspy 0,98 segundo, datasusr 2,38 segundos. PFPE2402.dbc: datasuspy 0,43 segundo, datasusr 1,31 segundo, pyreaddbc com dbfread 4,59 segundos.">
+        <div class="bars" role="img" aria-label="Gráfico de barras dos tempos de leitura. SPPE2601.dbc: datasuspy 0,99 segundo, datasusr 1,02 segundo. PFPE2402.dbc: datasuspy 0,43 segundo, datasusr 0,64 segundo, pyreaddbc com dbfread 4,59 segundos.">
           <div>
             <div class="file">SPPE2601.dbc <small>· cerca de 790 mil linhas × 37 colunas</small></div>
-            <div class="bar-row"><span>datasuspy</span><div class="track"><i class="k2" style="width:21.4%"></i></div><b>0,98</b></div>
-            <div class="bar-row"><span>datasusr (C)</span><div class="track"><i class="k1" style="width:51.9%"></i></div><b>2,38</b></div>
+            <div class="bar-row"><span>datasuspy</span><div class="track"><i class="k2" style="width:21.6%"></i></div><b>0,99</b></div>
+            <div class="bar-row"><span>datasusr</span><div class="track"><i class="k1" style="width:22.2%"></i></div><b>1,02</b></div>
           </div>
           <div>
             <div class="file">PFPE2402.dbc <small>· 208 mil linhas × 40 colunas</small></div>
             <div class="bar-row"><span>datasuspy</span><div class="track"><i class="k2" style="width:9.4%"></i></div><b>0,43</b></div>
-            <div class="bar-row"><span>datasusr (C)</span><div class="track"><i class="k1" style="width:28.5%"></i></div><b>1,31</b></div>
+            <div class="bar-row"><span>datasusr</span><div class="track"><i class="k1" style="width:13.9%"></i></div><b>0,64</b></div>
             <div class="bar-row"><span>pyreaddbc + dbfread</span><div class="track"><i class="k3" style="width:100%"></i></div><b>4,59</b></div>
           </div>
         </div>
       </div>
-      <p class="note">A comparação com o R não é de igual para igual: o R paga para criar as próprias strings, o Arrow não. Com o mesmo destino, o datasusr sobre a versão 0.1.0 deste núcleo leu 14 arquivos reais de 1,5 a 1,9 vez mais rápido que o leitor C. A versão 0.2.0 não guarda mais o arquivo descomprimido na memória, o que leva de 15% a 25% mais tempo e, no primeiro arquivo acima, baixa o pico de memória do datasuspy de 549 MB para 365 MB. A linha de comando, que além de ler comprime e grava o Parquet, levou 1,44 s e 0,59 s nos dois arquivos acima (melhor de três).</p>
+      <p class="note">R e Python ficam próximos porque fazem trabalhos diferentes: o R paga para criar as próprias strings, o Arrow não, enquanto o datasuspy ainda descomprime o arquivo duas vezes para conhecer o tipo das colunas antes da primeira linha. Desde a versão 0.3.0 o núcleo também lê em passada única, que é o que o datasusr 0.2.1 usa: com o leitor C anterior (0.1.1) os mesmos dois arquivos levavam 2,38 s e 1,31 s. Desde a 0.2.0 nenhuma versão guarda o arquivo descomprimido na memória; no primeiro arquivo acima o pico de memória do datasuspy é de 365 MB. No R, o datasusr 0.2.1 lê esses e outros três arquivos de 1,4 a 2,4 vezes mais rápido que os outros dois pacotes que leem <code>.dbc</code> (<a href="https://strategicprojects.github.io/datasusr/articles/comparison.html">comparação</a>). A linha de comando, que além de ler comprime e grava o Parquet, levou 1,44 s e 0,59 s nos dois arquivos acima (melhor de três, versão 0.2.0).</p>
     </div>
   </section>
 
