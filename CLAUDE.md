@@ -1,7 +1,7 @@
 # datasus-rs — notas para o Claude Code
 
 Leitor de arquivos `.dbc`/`.dbf` do DATASUS em Rust, compartilhado por três front ends. Repositório
-`StrategicProjects/datasus-rs`; 0.1.0 publicada em 2026-11-18 (crates.io, PyPI, Homebrew, Zenodo).
+`StrategicProjects/datasus-rs`; 0.2.0 publicada em 2026-12-04 (crates.io, PyPI, Homebrew, Zenodo); a 0.1.0 é de 2026-11-18.
 
 - `crates/datasus-core` — port do leitor C do pacote R `datasusr` (`~/Github/datasusr/src`): `blast.rs`
   (PKWare DCL), `container.rs` (detecção DBC/DBF), `dbf.rs` (tipos, parser, trait `Sink`). **Sem
@@ -54,12 +54,18 @@ Uma versão publicada não pode ser reutilizada em nenhum desses registros.
 - O workflow `pages.yml` roda a cada push no `main` que toque `site/`, o core ou o arrow: gera a referência
   com `cargo doc --no-deps -p datasus-core -p datasus-arrow` (com `RUSTDOCFLAGS=-D warnings`) em
   `site/api` (ignorado pelo git) e publica. O Pages do repositório precisa estar com source = GitHub Actions.
-- Os números da seção "Speed" e a saída do terminal no topo foram medidos em 2026-11-17/18; ao mudar o
+- Na seção "Speed", o datasuspy e a CLI foram remedidos com a 0.2.0 em 2026-12-04; o datasusr (C), o
+  pyreaddbc e a saída do terminal no topo são de 2026-11-17/18; ao mudar o
   leitor ou a CLI, conferir se ainda valem. A tabela de diferenças repete a do README: alterar as duas.
 - Conferir localmente: `cargo doc --no-deps -p datasus-core -p datasus-arrow`, copiar o `doc` do diretório
   de build (`~/.cargo/shared-target/doc`) para `site/api` e `python3 -m http.server -d site`.
 
 ## Decisões
+
+- Desde a 0.2.0 a área de registros de um DBC não fica na memória: `Table` descomprime em fluxo duas vezes
+  (`Scan` conta linhas e decide tipos; `read_rows` lê), com `blast::Stream` + `RecordStream` (janela de
+  4096 bytes). `decode()` continua devolvendo tudo em memória (usado pelo `datasus decompress`). Medido no
+  R com o `PAPE2401.dbc`: pico 1241 → 758 MB, leitura 15–25% mais lenta. Não voltar ao buffer único.
 
 - `blast()` tem limite de saída: a área de registros de um DBC só é descomprimida até o tamanho declarado
   no cabeçalho, e nada passa de 4 GiB (`decode_with_limit` muda o teto). Não remover.
