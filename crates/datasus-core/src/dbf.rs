@@ -813,10 +813,12 @@ impl OnePass {
         let stream = packed(&buf, header_len, payload, max_bytes).records();
         let pending = pending_of(&plan.infer, &plan.fields);
         // The caller sizes its buffers with `max_rows`, so no more rows than
-        // that are ever delivered.  No stream expands more than about 190
-        // times, which keeps a header from asking for room the payload
-        // cannot fill.
-        let room = (buf.len() as u64).saturating_mul(256) / plan.record_len as u64;
+        // that are ever delivered.  The header alone must not decide that
+        // size: the densest thing the format has is a 518-byte copy in 22
+        // bits, under 189 bytes out per byte in, so the payload bounds the
+        // record area as well.
+        let room = (buf.len() as u64).saturating_mul(189).saturating_add(518)
+            / plan.record_len as u64;
         let n_max = opts.n_max.unwrap_or(u64::MAX).min(plan.declared_records as u64).min(room);
 
         Ok(OnePass {
@@ -1073,7 +1075,11 @@ impl OnePass {
 impl OnePass {
     /// Read every row into owned columns (text decoded to UTF-8).
     pub fn collect(&mut self) -> Result<Vec<ColumnData>, Error> {
-        let mut sink = Collect { cols: empty_columns(&self.columns(), self.max_rows()), encoding: self.encoding() };
+        // `max_rows` is only a bound: reserve a little and let the columns
+        // grow with the rows that are really there.
+        let reserve = self.max_rows().min(1 << 16);
+        let mut sink =
+            Collect { cols: empty_columns(&self.columns(), reserve), encoding: self.encoding() };
         loop {
             match self.next(usize::MAX, &mut sink)? {
                 Step::Rows(_) => {}
@@ -1083,7 +1089,7 @@ impl OnePass {
                         sink.cols[c] = ColumnData::Double(doubles);
                     }
                 }
-                Step::Restart => sink.cols = empty_columns(&self.columns(), self.max_rows()),
+                Step::Restart => sink.cols = empty_columns(&self.columns(), reserve),
                 Step::End => return Ok(sink.cols),
             }
         }
