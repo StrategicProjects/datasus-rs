@@ -60,6 +60,11 @@ Uma versão publicada não pode ser reutilizada em nenhum desses registros.
 - Conferir localmente: `cargo doc --no-deps -p datasus-core -p datasus-arrow`, copiar o `doc` do diretório
   de build (`~/.cargo/shared-target/doc`) para `site/api` e `python3 -m http.server -d site`.
 
+- Deploy do Pages que falha com "Deployment failed, try again later": não usar "Re-run" (cada tentativa soma
+  um artefato `github-pages` ao mesmo run e o deploy passa a recusar) nem redisparar em seguida. Esperar e
+  disparar um run novo uma vez; conferir com `gh api repos/StrategicProjects/datasus-rs/pages/deployments/<sha>`.
+  Hipótese não confirmada: o Pages identifica o deployment pelo SHA, então um commit novo em `site/**` ajuda.
+
 ## Decisões
 
 - Desde a 0.2.0 a área de registros de um DBC não fica na memória: `Table` descomprime em fluxo duas vezes
