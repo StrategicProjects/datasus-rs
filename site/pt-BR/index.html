@@ -383,7 +383,7 @@ println!(<span class="c-str">"{} linhas x {} colunas"</span>,
         </div>
         <div class="bars" role="img" aria-label="Gráfico de barras dos tempos de leitura. SPPE2601.dbc: datasuspy 0,98 segundo, datasusr 2,38 segundos. PFPE2402.dbc: datasuspy 0,43 segundo, datasusr 1,31 segundo, pyreaddbc com dbfread 4,59 segundos.">
           <div>
-            <div class="file">SPPE2601.dbc <small>· 784 mil linhas × 37 colunas</small></div>
+            <div class="file">SPPE2601.dbc <small>· cerca de 790 mil linhas × 37 colunas</small></div>
             <div class="bar-row"><span>datasuspy</span><div class="track"><i class="k2" style="width:21.4%"></i></div><b>0,98</b></div>
             <div class="bar-row"><span>datasusr (C)</span><div class="track"><i class="k1" style="width:51.9%"></i></div><b>2,38</b></div>
           </div>
@@ -402,7 +402,7 @@ println!(<span class="c-str">"{} linhas x {} colunas"</span>,
   <section id="trust" class="alt">
     <div class="wrap">
       <h2>Conferido com o leitor C</h2>
-      <p class="sub">O núcleo é um port do leitor C do pacote R <a href="https://github.com/StrategicProjects/datasusr">datasusr</a> (versão 0.1.1, no CRAN). Um script do repositório lê o mesmo arquivo com os dois e compara todos os valores: 140 de 140 comparações são idênticas, em arquivos sintéticos e em 11 reais (hospitalar, ambulatorial, estabelecimentos, tabelas territoriais), variando seleção de colunas, limite de linhas, tipos, datas, remoção de espaços e codificação.</p>
+      <p class="sub">O núcleo é um port do leitor C do pacote R <a href="https://github.com/StrategicProjects/datasusr">datasusr</a> (versão 0.1.1; desde a 0.2.0 o pacote no CRAN lê com este núcleo). Um script do repositório lê o mesmo arquivo com os dois e compara todos os valores: 140 de 140 comparações são idênticas, em arquivos sintéticos e em 11 reais (hospitalar, ambulatorial, estabelecimentos, tabelas territoriais), variando seleção de colunas, limite de linhas, tipos, datas, remoção de espaços e codificação.</p>
       <div class="card scroll">
         <table class="cmp">
           <thead><tr><th>Onde os dois diferem, de propósito</th><th>Leitor C no R</th><th>datasus-rs</th></tr></thead>

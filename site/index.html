@@ -383,7 +383,7 @@ println!(<span class="c-str">"{} rows x {} columns"</span>,
         </div>
         <div class="bars" role="img" aria-label="Bar chart of reading times. SPPE2601.dbc: datasuspy 0.98 seconds, datasusr 2.38 seconds. PFPE2402.dbc: datasuspy 0.43 seconds, datasusr 1.31 seconds, pyreaddbc with dbfread 4.59 seconds.">
           <div>
-            <div class="file">SPPE2601.dbc <small>· 784 thousand rows × 37 columns</small></div>
+            <div class="file">SPPE2601.dbc <small>· about 790 thousand rows × 37 columns</small></div>
             <div class="bar-row"><span>datasuspy</span><div class="track"><i class="k2" style="width:21.4%"></i></div><b>0.98</b></div>
             <div class="bar-row"><span>datasusr (C)</span><div class="track"><i class="k1" style="width:51.9%"></i></div><b>2.38</b></div>
           </div>
@@ -402,7 +402,7 @@ println!(<span class="c-str">"{} rows x {} columns"</span>,
   <section id="trust" class="alt">
     <div class="wrap">
       <h2>Checked against the C reader</h2>
-      <p class="sub">The core is a port of the C reader of the <a href="https://github.com/StrategicProjects/datasusr">datasusr</a> R package (version 0.1.1, on CRAN). A script in the repository reads the same file with both and compares every value: 140 of 140 comparisons are identical, on synthetic files and on 11 real ones (hospital, outpatient, facilities, territorial tables), across column selection, row limits, column types, dates, trimming and encoding.</p>
+      <p class="sub">The core is a port of the C reader of the <a href="https://github.com/StrategicProjects/datasusr">datasusr</a> R package (version 0.1.1; since 0.2.0 the package on CRAN reads with this core). A script in the repository reads the same file with both and compares every value: 140 of 140 comparisons are identical, on synthetic files and on 11 real ones (hospital, outpatient, facilities, territorial tables), across column selection, row limits, column types, dates, trimming and encoding.</p>
       <div class="card scroll">
         <table class="cmp">
           <thead><tr><th>Where the two differ, by design</th><th>C reader in R</th><th>datasus-rs</th></tr></thead>
