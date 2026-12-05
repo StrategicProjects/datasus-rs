@@ -10,8 +10,8 @@
 class Datasus < Formula
   desc "Convert DATASUS .dbc/.dbf files to Parquet, CSV or DBF"
   homepage "https://github.com/StrategicProjects/datasus-rs"
-  url "https://github.com/StrategicProjects/datasus-rs/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "756ad628c760301d827eb70803ed8c7529566fabcfd9b2cc149bc762eed09bd7"
+  url "https://github.com/StrategicProjects/datasus-rs/archive/refs/tags/v0.2.0.tar.gz"
+  sha256 "45f4e2aa25059666203c96190ff05a9fcb73d1e60e66492dd7f9e3ad1275f66f"
   license "MIT"
   head "https://github.com/StrategicProjects/datasus-rs.git", branch: "main"
 
